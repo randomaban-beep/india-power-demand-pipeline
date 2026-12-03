@@ -8,6 +8,7 @@ the most recent days using Open-Meteo Forecast API with past_days.
 from __future__ import annotations
 
 import datetime as dt
+import time
 from typing import Any
 import requests
 from sqlalchemy import text
@@ -20,6 +21,35 @@ log = get_logger(__name__)
 
 ARCHIVE_API_URL = "https://archive-api.open-meteo.com/v1/archive"
 FORECAST_API_URL = "https://api.open-meteo.com/v1/forecast"
+
+
+def _get_hourly_json_with_retry(
+    url: str,
+    params: dict[str, Any],
+    timeout: int = 60,
+    retries: int = 3,
+) -> dict[str, Any]:
+    """Fetch Open-Meteo hourly JSON payload with retry and exponential backoff."""
+    last_err: Exception | None = None
+    for attempt in range(1, retries + 1):
+        try:
+            resp = requests.get(url, params=params, timeout=timeout)
+            resp.raise_for_status()
+            return resp.json().get("hourly", {})
+        except requests.RequestException as err:
+            last_err = err
+            if attempt < retries:
+                wait_s = 2 ** attempt
+                log.warning(
+                    "Open-Meteo request failed (attempt %d/%d, retrying in %ds): %s",
+                    attempt,
+                    retries,
+                    wait_s,
+                    err,
+                )
+                time.sleep(wait_s)
+    assert last_err is not None
+    raise last_err
 
 
 def create_raw_weather_table() -> None:
@@ -56,9 +86,7 @@ def fetch_city_weather_archive(
         "hourly": "temperature_2m,relative_humidity_2m,wind_speed_10m",
         "timezone": "Asia/Kolkata",
     }
-    resp = requests.get(ARCHIVE_API_URL, params=params, timeout=45)
-    resp.raise_for_status()
-    data = resp.json().get("hourly", {})
+    data = _get_hourly_json_with_retry(ARCHIVE_API_URL, params, timeout=60, retries=3)
 
     times = data.get("time", [])
     temps = data.get("temperature_2m", [])
@@ -92,9 +120,7 @@ def fetch_city_weather_recent(
         "hourly": "temperature_2m,relative_humidity_2m,wind_speed_10m",
         "timezone": "Asia/Kolkata",
     }
-    resp = requests.get(FORECAST_API_URL, params=params, timeout=30)
-    resp.raise_for_status()
-    data = resp.json().get("hourly", {})
+    data = _get_hourly_json_with_retry(FORECAST_API_URL, params, timeout=45, retries=3)
 
     times = data.get("time", [])
     temps = data.get("temperature_2m", [])
@@ -160,13 +186,18 @@ def ingest_weather(start_date: str | None = None, end_date: str | None = None) -
         log.info("Fetching weather for %s (%s to %s)...", city, city_start_date, end_date)
         try:
             records: list[dict[str, Any]] = []
-            archive_end = (today - dt.timedelta(days=5)).isoformat()
-            if city_start_date <= archive_end:
-                records = fetch_city_weather_archive(
-                    city, coords["lat"], coords["lon"], city_start_date, min(end_date, archive_end)
-                )
+            days_back = (today - dt.date.fromisoformat(city_start_date)).days
+            if days_back <= 90:
+                past_days = min(92, max(7, days_back + 1))
+                recent_records = fetch_city_weather_recent(city, coords["lat"], coords["lon"], past_days=past_days)
+            else:
+                archive_end = (today - dt.timedelta(days=5)).isoformat()
+                if city_start_date <= archive_end:
+                    records = fetch_city_weather_archive(
+                        city, coords["lat"], coords["lon"], city_start_date, min(end_date, archive_end)
+                    )
+                recent_records = fetch_city_weather_recent(city, coords["lat"], coords["lon"], past_days=7)
 
-            recent_records = fetch_city_weather_recent(city, coords["lat"], coords["lon"], past_days=7)
             rec_map = {r["timestamp_ist"]: r for r in records}
             for r in recent_records:
                 if r["timestamp_ist"] <= f"{end_date}T23:00" and r["timestamp_ist"] >= f"{city_start_date}T00:00":
